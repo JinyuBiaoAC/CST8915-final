@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
-	"strings"
+	"net/http"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
-	"github.com/gofrs/uuid"
 )
 
 type PartitionKey struct {
@@ -151,14 +153,8 @@ func (r *CosmosDBOrderRepo) InsertOrders(orders []Order) error {
 			return err
 		}
 
-		// add id with value of uuid.NewV4() to marhsalled order
-		uuidWithHyphen, err := uuid.NewV4()
-		if err != nil {
-			log.Printf("failed to generate uuid: %v\n", err)
-			return err
-		}
-		uuid := strings.Replace(uuidWithHyphen.String(), "-", "", -1)
-		order["id"] = uuid
+		// Stable document ID: retries of the same Service Bus message cannot create a second order.
+		order["id"] = o.OrderID
 
 		order[r.partitionKey.Key] = r.partitionKey.Value
 
@@ -170,6 +166,12 @@ func (r *CosmosDBOrderRepo) InsertOrders(orders []Order) error {
 
 		_, err = r.db.CreateItem(context.Background(), pk, marshalledOrder, nil)
 		if err != nil {
+			var responseErr *azcore.ResponseError
+			if errors.As(err, &responseErr) && responseErr.StatusCode == http.StatusConflict {
+				// The order already exists. Do not overwrite its current status.
+				log.Printf("Order %s already persisted; skipping duplicate delivery", o.OrderID)
+				continue
+			}
 			log.Printf("failed to create item: %v\n", err)
 			return err
 		}
@@ -196,7 +198,7 @@ func (r *CosmosDBOrderRepo) UpdateOrder(order Order) error {
 	for queryPager.More() {
 		queryResponse, err := queryPager.NextPage(context.Background())
 		if err != nil {
-			break
+			return err
 		}
 
 		for _, item := range queryResponse.Items {
@@ -211,6 +213,9 @@ func (r *CosmosDBOrderRepo) UpdateOrder(order Order) error {
 		}
 	}
 
+	if existingOrderId == "" {
+		return fmt.Errorf("order %s not found", order.OrderID)
+	}
 	patch := azcosmos.PatchOperations{}
 	patch.AppendReplace("/status", order.Status)
 

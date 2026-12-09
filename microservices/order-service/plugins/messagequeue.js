@@ -2,6 +2,7 @@
 
 const fp = require('fastify-plugin')
 const rhea = require('rhea')
+const { randomInt } = require('node:crypto')
 
 async function publishToRabbitMQ(body) {
   const container = rhea.create_container()
@@ -47,6 +48,27 @@ async function publishToRabbitMQ(body) {
 
 module.exports = fp(async function (fastify) {
   fastify.decorate('sendMessage', async function (body) {
+    const connectionString = process.env.SERVICE_BUS_CONNECTION_STRING
+    if (connectionString) {
+      const { ServiceBusClient } = require('@azure/service-bus')
+      const order = JSON.parse(body.toString())
+      // Keep numeric IDs compatible with the existing admin API.
+      order.orderId = randomInt(100000, 2 ** 48).toString()
+      order.status = 0
+      const client = new ServiceBusClient(connectionString)
+      try {
+        const sender = client.createSender(process.env.ORDER_QUEUE_NAME)
+        await sender.sendMessages({
+          body: Buffer.from(JSON.stringify(order)),
+          messageId: order.orderId,
+          contentType: 'application/json'
+        })
+        fastify.log.info({ orderId: order.orderId }, 'Order sent to Azure Service Bus')
+      } finally {
+        await client.close()
+      }
+      return
+    }
     if (process.env.ORDER_QUEUE_USERNAME && process.env.ORDER_QUEUE_PASSWORD) {
       return publishToRabbitMQ(body)
     }

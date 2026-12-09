@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -66,24 +67,27 @@ func fetchOrders(c *gin.Context) {
 		return
 	}
 
-	// Get orders from the queue
-	orders, err := getOrdersFromQueue()
-	if err != nil {
-		log.Printf("Failed to fetch orders from queue: %s", err)
-		c.AbortWithStatus(http.StatusInternalServerError)
-		return
+	if os.Getenv("SERVICE_BUS_CONNECTION_STRING") != "" {
+		if err := receiveAndStoreServiceBusOrders(client.repo); err != nil {
+			log.Printf("Service Bus order processing failed: %s", err)
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+	} else {
+		orders, err := getOrdersFromQueue()
+		if err != nil {
+			log.Printf("Failed to fetch orders from queue: %s", err)
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+		if err := client.repo.InsertOrders(orders); err != nil {
+			log.Printf("Failed to save orders to database: %s", err)
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
 	}
-
-	// Save orders to database
-	err = client.repo.InsertOrders(orders)
-	if err != nil {
-		log.Printf("Failed to save orders to database: %s", err)
-		c.AbortWithStatus(http.StatusInternalServerError)
-		return
-	}
-
-	// Return the orders to be processed
-	orders, err = client.repo.GetPendingOrders()
+	// Return pending orders whether or not new messages arrived.
+	orders, err := client.repo.GetPendingOrders()
 	if err != nil {
 		log.Printf("Failed to get pending orders from database: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
@@ -121,6 +125,9 @@ func getOrder(c *gin.Context) {
 	c.IndentedJSON(http.StatusOK, order)
 }
 
+// Serialize status transitions within this single-replica prototype.
+var orderUpdateMu sync.Mutex
+
 // Updates the status of an order
 func updateOrder(c *gin.Context) {
 	client, ok := c.MustGet("orderService").(*OrderService)
@@ -147,21 +154,50 @@ func updateOrder(c *gin.Context) {
 
 	sanitizedOrderId := strconv.FormatInt(int64(id), 10)
 
-	sanitizedOrder := Order{
-		OrderID:    sanitizedOrderId,
-		CustomerID: order.CustomerID,
-		Items:      order.Items,
-		Status:     order.Status,
+	if order.Status != Pending && order.Status != Processing && order.Status != Complete {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
 	}
+	orderUpdateMu.Lock()
+	defer orderUpdateMu.Unlock()
 
-	err = client.repo.UpdateOrder(sanitizedOrder)
+	// Use the persisted order, not client-supplied prices or quantities.
+	stored, err := client.repo.GetOrder(sanitizedOrderId)
 	if err != nil {
-		log.Printf("Failed to update order status: %s", err)
+		log.Printf("Failed to read order %s: %v", sanitizedOrderId, err)
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
-
-	c.SetAccepted("202")
+	if stored.OrderID == "" {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	// Repeated completion requests must not count the same sale again.
+	if stored.Status == Complete {
+		if order.Status == Complete {
+			c.Status(http.StatusAccepted)
+		} else {
+			c.AbortWithStatus(http.StatusConflict)
+		}
+		return
+	}
+	stored.Status = order.Status
+	if err := client.repo.UpdateOrder(stored); err != nil {
+		log.Printf("Failed to update order status: %v", err)
+		c.AbortWithStatus(http.StatusInternalServerError)
+		return
+	}
+	if stored.Status == Complete {
+		if err := publishSalesEvents(stored); err != nil {
+			// Database already committed. This prototype has no durable outbox.
+			// Log the order ID for reconciliation; do not blindly resend.
+			log.Printf("Order %s completed but sales event publication failed: %v", stored.OrderID, err)
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Order completed, but sales event delivery could not be confirmed", "orderId": stored.OrderID})
+			return
+		}
+		log.Printf("Published %d sales events for order %s", len(stored.Items), stored.OrderID)
+	}
+	c.Status(http.StatusAccepted)
 }
 
 // Gets an environment variable or exits if it is not set

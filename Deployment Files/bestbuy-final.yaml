@@ -1,0 +1,414 @@
+# Consolidated deployment; create the four Kubernetes Secrets separately before deploying.
+# Azure services must already exist. No secret values are included.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bestbuy
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bestbuy-servicebus-config
+  namespace: bestbuy
+data:
+  ORDER_QUEUE_NAME: orders
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bestbuy-cosmos-config
+  namespace: bestbuy
+data:
+  ORDER_DB_API: cosmosdbsql
+  ORDER_DB_URI: https://cosmos-bestbuy-bjyt.documents.azure.com:443/
+  ORDER_DB_NAME: orderdb
+  ORDER_DB_CONTAINER_NAME: orders
+  ORDER_DB_PARTITION_KEY: storeId
+  ORDER_DB_PARTITION_VALUE: bestbuy
+  USE_WORKLOAD_IDENTITY_AUTH: 'false'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bestbuy-analytics-config
+  namespace: bestbuy
+data:
+  EVENT_HUB_NAME: sales-events
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  namespace: bestbuy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: order-service
+  template:
+    metadata:
+      labels:
+        app: order-service
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+      - name: order-service
+        image: bjyt0420/order-service:final
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 3000
+        env:
+        - name: FASTIFY_ADDRESS
+          value: 0.0.0.0
+        - name: ORDER_QUEUE_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: bestbuy-servicebus-config
+              key: ORDER_QUEUE_NAME
+        - name: SERVICE_BUS_CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: bestbuy-sb-producer
+              key: connection-string
+        resources:
+          requests:
+            cpu: 1m
+            memory: 50Mi
+          limits:
+            cpu: 100m
+            memory: 256Mi
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 3000
+          failureThreshold: 5
+          initialDelaySeconds: 20
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3000
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3000
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: makeline-service
+  namespace: bestbuy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: makeline-service
+  template:
+    metadata:
+      labels:
+        app: makeline-service
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+      - name: makeline-service
+        image: bjyt0420/makeline-service:analytics
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 3001
+        env:
+        - name: ORDER_QUEUE_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: bestbuy-servicebus-config
+              key: ORDER_QUEUE_NAME
+        - name: SERVICE_BUS_CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: bestbuy-sb-consumer
+              key: connection-string
+        - name: ORDER_DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: bestbuy-cosmos-secret
+              key: account-key
+        - name: EVENT_HUB_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: bestbuy-analytics-config
+              key: EVENT_HUB_NAME
+        - name: EVENT_HUB_CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: bestbuy-eh-producer
+              key: connection-string
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 3001
+          failureThreshold: 10
+          periodSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3001
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3001
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
+        envFrom:
+        - configMapRef:
+            name: bestbuy-cosmos-config
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: product-service
+  namespace: bestbuy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: product-service
+  template:
+    metadata:
+      labels:
+        app: product-service
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+      - name: product-service
+        image: bjyt0420/product-service:final
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 3002
+        env:
+        - name: AI_SERVICE_URL
+          value: http://ai-service:5001/
+        resources:
+          requests:
+            cpu: 1m
+            memory: 1Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3002
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3002
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: store-front
+  namespace: bestbuy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: store-front
+  template:
+    metadata:
+      labels:
+        app: store-front
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+      - name: store-front
+        image: bjyt0420/store-front:final
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8080
+          name: store-front
+        env:
+        - name: VUE_APP_ORDER_SERVICE_URL
+          value: http://order-service:3000/
+        - name: VUE_APP_PRODUCT_SERVICE_URL
+          value: http://product-service:3002/
+        resources:
+          requests:
+            cpu: 1m
+            memory: 200Mi
+          limits:
+            cpu: 1000m
+            memory: 512Mi
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          failureThreshold: 3
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 3
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: store-admin
+  namespace: bestbuy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: store-admin
+  template:
+    metadata:
+      labels:
+        app: store-admin
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+      - name: store-admin
+        image: bjyt0420/store-admin:final
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8081
+          name: store-admin
+        env:
+        - name: VUE_APP_PRODUCT_SERVICE_URL
+          value: http://product-service:3002/
+        - name: VUE_APP_MAKELINE_SERVICE_URL
+          value: http://makeline-service:3001/
+        resources:
+          requests:
+            cpu: 1m
+            memory: 200Mi
+          limits:
+            cpu: 1000m
+            memory: 512Mi
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 8081
+          failureThreshold: 3
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8081
+          failureThreshold: 3
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8081
+          failureThreshold: 5
+          initialDelaySeconds: 3
+          periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-service
+  namespace: bestbuy
+spec:
+  type: ClusterIP
+  ports:
+  - name: http
+    port: 3000
+    targetPort: 3000
+  selector:
+    app: order-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: makeline-service
+  namespace: bestbuy
+spec:
+  type: ClusterIP
+  ports:
+  - name: http
+    port: 3001
+    targetPort: 3001
+  selector:
+    app: makeline-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: product-service
+  namespace: bestbuy
+spec:
+  type: ClusterIP
+  ports:
+  - name: http
+    port: 3002
+    targetPort: 3002
+  selector:
+    app: product-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: store-front
+  namespace: bestbuy
+spec:
+  ports:
+  - port: 80
+    targetPort: 8080
+  selector:
+    app: store-front
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: store-admin
+  namespace: bestbuy
+spec:
+  ports:
+  - port: 80
+    targetPort: 8081
+  selector:
+    app: store-admin
+  type: ClusterIP

@@ -197,3 +197,58 @@ func unmarshalOrderFromQueue(data []byte) (Order, error) {
 
 	return order, nil
 }
+
+// receiveAndStoreServiceBusOrders settles each message only after persistence.
+// The existing employee GET /order/fetch endpoint triggers this consumer.
+func receiveAndStoreServiceBusOrders(repo OrderRepo) error {
+	queueName := os.Getenv("ORDER_QUEUE_NAME")
+	if queueName == "" {
+		return errors.New("ORDER_QUEUE_NAME is not set")
+	}
+	client, err := azservicebus.NewClientFromConnectionString(os.Getenv("SERVICE_BUS_CONNECTION_STRING"), nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.Close(ctx)
+	}()
+	receiver, err := client.NewReceiverForQueue(queueName, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = receiver.Close(ctx)
+	}()
+	receiveCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	messages, err := receiver.ReceiveMessages(receiveCtx, 10, nil)
+	cancel()
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	for _, message := range messages {
+		var order Order
+		if err := json.Unmarshal(message.Body, &order); err != nil {
+			return fmt.Errorf("invalid order message: %w", err)
+		}
+		if id, err := strconv.ParseInt(order.OrderID, 10, 64); err != nil || id < 100000 || order.CustomerID == "" || len(order.Items) == 0 {
+			return errors.New("invalid Service Bus order")
+		}
+		order.Status = Pending
+		if err := repo.InsertOrders([]Order{order}); err != nil {
+			// Closing the receiver or lock expiry makes the unsettled message available again.
+			return fmt.Errorf("failed to persist order: %w", err)
+		}
+		settleCtx, settleCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := receiver.CompleteMessage(settleCtx, message, nil)
+		settleCancel()
+		if err != nil {
+			return fmt.Errorf("failed to complete Service Bus message: %w", err)
+		}
+		log.Printf("Service Bus order %s persisted and message completed", order.OrderID)
+	}
+	return nil
+}

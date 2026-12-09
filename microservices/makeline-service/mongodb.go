@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"log"
+	"os"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -102,6 +103,17 @@ func (r *MongoDBOrderRepo) GetOrder(id string) (Order, error) {
 
 func (r *MongoDBOrderRepo) InsertOrders(orders []Order) error {
 	ctx := context.TODO()
+	if os.Getenv("SERVICE_BUS_CONNECTION_STRING") != "" {
+		// Use a stable MongoDB _id so redelivery cannot reset a fulfilled order.
+		for _, order := range orders {
+			_, err := r.db.UpdateOne(ctx, bson.M{"_id": order.OrderID},
+				bson.M{"$setOnInsert": order}, options.UpdateOne().SetUpsert(true))
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	var ordersInterface []interface{}
 	for _, o := range orders {
