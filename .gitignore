@@ -1,0 +1,10 @@
+node_modules/
+target/
+dist/
+.env
+.env.*
+secrets.yaml
+*.b64
+kubeconfig*
+__pycache__/
+.venv/
