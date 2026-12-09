@@ -1,0 +1,102 @@
+name: CI/CD - store-front
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'microservices/store-front/**'
+      - '.github/workflows/store-front.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bestbuy-store-front-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SERVICE: store-front
+  IMAGE_REPO: bjyt0420/store-front
+
+jobs:
+  build:
+    name: Build, validate and publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$IMAGE_REPO:ci-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --tag "$image" "microservices/$SERVICE"
+      - name: Validate built image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$IMAGE_REPO:ci-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker image inspect "$image" --format 'Image ID: {{.Id}} | OS: {{.Os}} | Arch: {{.Architecture}}'
+          test "$(docker image inspect "$image" --format '{{.Os}}')" = linux
+          test "$(docker image inspect "$image" --format '{{.Architecture}}')" = amd64
+      - name: Log in to Docker Hub
+        shell: bash
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$DOCKER_PASSWORD" | docker login --username "$DOCKER_USERNAME" --password-stdin
+      - name: Push image to Docker Hub
+        id: publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$IMAGE_REPO:ci-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker push "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Log out of Docker Hub
+        if: always()
+        run: docker logout
+
+  deploy:
+    name: Deploy and verify local Kubernetes
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: [self-hosted, Windows, X64, bestbuy-local]
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      DEPLOY_IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - name: Check cluster
+        shell: powershell
+        run: |
+          kubectl --context docker-desktop get namespace bestbuy
+          if ($LASTEXITCODE -ne 0) { throw 'Kubernetes context or namespace unavailable' }
+      - name: Update image
+        shell: powershell
+        run: |
+          if (-not $env:DEPLOY_IMAGE.StartsWith("$($env:IMAGE_REPO):ci-")) { throw 'Unexpected image' }
+          kubectl --context docker-desktop -n bestbuy set image "deployment/$($env:SERVICE)" "$($env:SERVICE)=$($env:DEPLOY_IMAGE)"
+          if ($LASTEXITCODE -ne 0) { throw 'Image update failed' }
+      - name: Verify rollout and image
+        shell: powershell
+        run: |
+          kubectl --context docker-desktop -n bestbuy rollout status "deployment/$($env:SERVICE)" --timeout=300s
+          if ($LASTEXITCODE -ne 0) { throw 'Rollout failed' }
+          $deployment = kubectl --context docker-desktop -n bestbuy get deployment $env:SERVICE -o json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read deployment' }
+          $deployment = $deployment | ConvertFrom-Json
+          $container = $deployment.spec.template.spec.containers | Where-Object { $_.name -eq $env:SERVICE }
+          if ($container.image -ne $env:DEPLOY_IMAGE) { throw 'Deployed image mismatch' }
+          kubectl --context docker-desktop -n bestbuy get deployment $env:SERVICE -o wide
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify deployment' }
+          Write-Host "Verified deployment of $env:DEPLOY_IMAGE"
