@@ -1,0 +1,24 @@
+digraph BestBuy {
+ graph [rankdir=TB, bgcolor="white", fontname="Arial", pad=0.3, nodesep=0.35, ranksep=0.45, labelloc=t, label="Best Buy | Cloud-native retail prototype", fontsize=20];
+ node [shape=box, style="rounded,filled", fillcolor="#F4F7FC", color="#55739A", fontname="Arial", fontsize=11, margin="0.16,0.10"];
+ edge [fontname="Arial", fontsize=9, color="#526173", arrowsize=.7];
+ customer [label="Customer"]; employee [label="Employee"]; manager [label="Store manager"];
+ subgraph cluster_local {label="Implemented: Docker Desktop Kubernetes | bestbuy namespace"; style="rounded,dashed"; color="#55739A";
+ front [label="Store Front\nVue.js | 8080"]; admin [label="Store Admin\nVue.js | 8081"];
+ order [label="Order Service\nNode.js | 3000"]; product [label="Product Service\nRust | 3002"]; make [label="Makeline Service\nGo | 3001"];
+ cfg [label="ConfigMaps + Secrets",shape=note,fillcolor="#FFFFFF"];
+ {rank=same;front;admin}; {rank=same;order;product;make};
+ front -> order [label="submit order"]; front -> product [label="catalog"]; admin -> product [label="catalog"]; admin -> make [label="query / fulfill"];
+ cfg -> order [style=dotted]; cfg -> make [style=dotted];
+ }
+ subgraph cluster_azure { label="Azure managed services | Sweden Central"; color="#488568"; style=rounded;
+ node [fillcolor="#EAF5EF",color="#488568"];
+ bus [label="Service Bus Basic\norders queue"]; db [label="Cosmos DB NoSQL\norderdb / orders\nServerless | /storeId"];
+ eh [label="Event Hubs Basic\nsales-events | 1 TU"]; asa [label="Stream Analytics Standard V2\nRevenue by product / 1-minute windows"]; blob [label="Blob Storage Hot LRS\nsales-analytics | JSON lines"];
+ {rank=same;bus;db;eh}; eh -> asa -> blob;
+ }
+ customer -> front [label="HTTP :8082"]; employee -> admin [label="HTTP :8083"]; order -> bus [label="Send"]; bus -> make [label="Receive / settle"]; make -> db [dir=both,label="read / write"]; make -> eh [label="completed order events"]; blob -> manager [label="inspect results"];
+ subgraph cluster_ci {label="Delivery pipeline (one per component)"; style=rounded; color="#8B6EAA"; node [fillcolor="#F2EDF7",color="#8B6EAA"]; git [label="GitHub main branch"]; ci [label="GitHub-hosted runner\nBuild / validate / push"]; hub [label="Docker Hub\nversioned image"]; runner [label="Private repo: Windows runner\nkubectl set image / verify"];
+ git -> ci -> hub -> runner; }
+ runner -> make [style=dashed,label="Update deployments / verify",constraint=false];
+ }
