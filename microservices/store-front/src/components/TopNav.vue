@@ -2,7 +2,7 @@
   <nav>
     <div class="logo">
       <a href="/">
-        <span class="brand-mark">BEST BUY</span>
+        <span class="brand-mark">BEST BUY - Cloud Store Page</span>
       </a>
     </div>
     <button class="hamburger" aria-label="Toggle navigation" :aria-expanded="isNavOpen" @click="toggleNav">
