@@ -176,4 +176,4 @@ OpenAI ChatGPT assisted with planning, source analysis, generation and revision 
 
 ## 11. Manager pitch
 
-YouTube link: **[TO ADD after recording]**. The video must be no longer than 15 minutes and demonstrate a real order, verified analytics output, design and costs, and one CI/CD pipeline in action.
+YouTube link: [demo](https://youtu.be/zJXbWxleSXA). The video must be no longer than 15 minutes and demonstrate a real order, verified analytics output, design and costs, and one CI/CD pipeline in action.
